@@ -1,0 +1,42 @@
+@import "tailwindcss";
+
+/* Base styles for the PDF viewer */
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+}
+
+/* Smooth scrolling for the entire app */
+html {
+  scroll-behavior: smooth;
+}
+
+/* Prevent text selection during pinch-zoom */
+.pdf-viewer-container {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Custom scrollbar for desktop */
+@media (min-width: 768px) {
+  .pdf-scroll-container::-webkit-scrollbar {
+    width: 8px;
+  }
+
+  .pdf-scroll-container::-webkit-scrollbar-track {
+    background: #f1f1f1;
+    border-radius: 4px;
+  }
+
+  .pdf-scroll-container::-webkit-scrollbar-thumb {
+    background: #c1c1c1;
+    border-radius: 4px;
+  }
+
+  .pdf-scroll-container::-webkit-scrollbar-thumb:hover {
+    background: #a1a1a1;
+  }
+}
