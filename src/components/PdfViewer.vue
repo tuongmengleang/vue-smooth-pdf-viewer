@@ -54,9 +54,17 @@ const currentPage = ref(1)
 
 // Touch/Gesture state
 const isPinching = ref(false)
-const lastPinchDistance = ref(0)
+const initialPinchDistance = ref(0)
+const initialPinchScale = ref(1)
+const pinchCenter = ref<{ x: number; y: number } | null>(null)
 const lastTapTime = ref(0)
-const doubleTapTimeout = ref<number | null>(null)
+const lastTapPosition = ref<{ x: number; y: number } | null>(null)
+const gestureEndTimeout = ref<number | null>(null)
+
+// Visual transform state (for smooth CSS-based zoom during gestures)
+const visualScale = ref(1) // Multiplier on top of base scale during gesture
+const transformOrigin = ref('center center')
+const isGestureActive = ref(false)
 
 // Page dimensions (based on first page)
 const baseDimensions = ref<{ width: number; height: number } | null>(null)
@@ -260,26 +268,78 @@ function getTouchDistance(touches: TouchList): number {
   return Math.sqrt(dx * dx + dy * dy)
 }
 
+function getTouchCenter(touches: TouchList): { x: number; y: number } | null {
+  if (touches.length < 2) return null
+  const touch0 = touches[0]
+  const touch1 = touches[1]
+  if (!touch0 || !touch1) return null
+  return {
+    x: (touch0.clientX + touch1.clientX) / 2,
+    y: (touch0.clientY + touch1.clientY) / 2,
+  }
+}
+
+function getPointInContainer(clientX: number, clientY: number): { x: number; y: number } | null {
+  if (!scrollContainerRef.value) return null
+  const rect = scrollContainerRef.value.getBoundingClientRect()
+  return {
+    x: clientX - rect.left + scrollContainerRef.value.scrollLeft,
+    y: clientY - rect.top + scrollContainerRef.value.scrollTop,
+  }
+}
+
 function handleTouchStart(event: TouchEvent) {
+  // Clear any pending gesture end
+  if (gestureEndTimeout.value) {
+    clearTimeout(gestureEndTimeout.value)
+    gestureEndTimeout.value = null
+  }
+
   if (event.touches.length === 2) {
+    // Start pinch gesture
     isPinching.value = true
-    lastPinchDistance.value = getTouchDistance(event.touches)
+    isGestureActive.value = true
+    initialPinchDistance.value = getTouchDistance(event.touches)
+    initialPinchScale.value = scale.value
+    visualScale.value = 1
+
+    // Calculate pinch center relative to scroll container
+    const center = getTouchCenter(event.touches)
+    if (center && scrollContainerRef.value) {
+      pinchCenter.value = getPointInContainer(center.x, center.y)
+
+      // Set transform origin to pinch center
+      if (pinchCenter.value && pagesContainerRef.value) {
+        transformOrigin.value = `${pinchCenter.value.x}px ${pinchCenter.value.y}px`
+      }
+    }
+
     event.preventDefault()
   } else if (event.touches.length === 1) {
+    const touch = event.touches[0]
+    if (!touch) return
+
     // Double-tap detection
     const now = Date.now()
     const timeSinceLastTap = now - lastTapTime.value
+    const currentPos = { x: touch.clientX, y: touch.clientY }
 
-    if (timeSinceLastTap < 300 && timeSinceLastTap > 0) {
+    // Check if tap is near the last tap position (within 50px)
+    const isNearLastTap = lastTapPosition.value
+      ? Math.abs(currentPos.x - lastTapPosition.value.x) < 50 &&
+        Math.abs(currentPos.y - lastTapPosition.value.y) < 50
+      : false
+
+    if (timeSinceLastTap < 300 && timeSinceLastTap > 0 && isNearLastTap) {
       // Double tap detected
-      if (doubleTapTimeout.value) {
-        clearTimeout(doubleTapTimeout.value)
-        doubleTapTimeout.value = null
-      }
-      handleDoubleTap(event)
+      event.preventDefault()
+      handleDoubleTap(touch.clientX, touch.clientY)
+      lastTapTime.value = 0
+      lastTapPosition.value = null
+    } else {
+      lastTapTime.value = now
+      lastTapPosition.value = currentPos
     }
-
-    lastTapTime.value = now
   }
 }
 
@@ -289,30 +349,119 @@ function handleTouchMove(event: TouchEvent) {
   event.preventDefault()
 
   const currentDistance = getTouchDistance(event.touches)
-  const delta = currentDistance - lastPinchDistance.value
-  const scaleChange = delta * 0.005 // Sensitivity factor
+  if (initialPinchDistance.value === 0) return
 
-  setScale(scale.value + scaleChange)
-  lastPinchDistance.value = currentDistance
+  // Calculate visual scale ratio
+  const scaleRatio = currentDistance / initialPinchDistance.value
+  const targetScale = initialPinchScale.value * scaleRatio
+
+  // Clamp to min/max bounds
+  const clampedScale = Math.max(props.minScale, Math.min(targetScale, props.maxScale))
+
+  // Visual scale is the ratio between target and current base scale
+  visualScale.value = clampedScale / scale.value
+
+  // Update pinch center as fingers move
+  const center = getTouchCenter(event.touches)
+  if (center) {
+    const containerPoint = getPointInContainer(center.x, center.y)
+    if (containerPoint) {
+      pinchCenter.value = containerPoint
+      transformOrigin.value = `${containerPoint.x}px ${containerPoint.y}px`
+    }
+  }
 }
 
 function handleTouchEnd(event: TouchEvent) {
-  if (event.touches.length < 2) {
+  if (event.touches.length < 2 && isPinching.value) {
     isPinching.value = false
-    lastPinchDistance.value = 0
+
+    // Debounce the actual scale application to allow for gesture continuation
+    gestureEndTimeout.value = window.setTimeout(() => {
+      commitGestureZoom()
+    }, 100)
   }
 }
 
-function handleDoubleTap(event: TouchEvent) {
-  const touch = event.touches[0]
-  if (!touch || !scrollContainerRef.value) return
+function commitGestureZoom() {
+  if (!isGestureActive.value) return
 
-  // Toggle between 1x and 2x zoom on double tap
-  if (scale.value === 1) {
-    setScale(2)
+  const newScale = scale.value * visualScale.value
+  const clampedScale = Math.max(props.minScale, Math.min(newScale, props.maxScale))
+
+  // Store scroll position info before changing scale
+  const scrollContainer = scrollContainerRef.value
+  const focalPoint = pinchCenter.value
+
+  if (scrollContainer && focalPoint && clampedScale !== scale.value) {
+    // Calculate the scroll position that keeps the focal point stationary
+    const scaleRatio = clampedScale / scale.value
+
+    // Current scroll position
+    const scrollLeft = scrollContainer.scrollLeft
+    const scrollTop = scrollContainer.scrollTop
+
+    // Calculate new scroll position to maintain focal point
+    const newScrollLeft = focalPoint.x * scaleRatio - (focalPoint.x - scrollLeft)
+    const newScrollTop = focalPoint.y * scaleRatio - (focalPoint.y - scrollTop)
+
+    // Reset visual transform
+    visualScale.value = 1
+    isGestureActive.value = false
+
+    // Apply the actual scale
+    scale.value = clampedScale
+    emit('scaleChange', clampedScale)
+
+    // Re-render and restore scroll position
+    nextTick(() => {
+      scrollContainer.scrollLeft = Math.max(0, newScrollLeft)
+      scrollContainer.scrollTop = Math.max(0, newScrollTop)
+      rerenderAllPages()
+    })
   } else {
-    setScale(1)
+    // Reset visual transform without scale change
+    visualScale.value = 1
+    isGestureActive.value = false
   }
+
+  // Reset gesture state
+  pinchCenter.value = null
+  initialPinchDistance.value = 0
+  initialPinchScale.value = scale.value
+}
+
+function handleDoubleTap(clientX: number, clientY: number) {
+  if (!scrollContainerRef.value) return
+
+  const scrollContainer = scrollContainerRef.value
+  const focalPoint = getPointInContainer(clientX, clientY)
+  if (!focalPoint) return
+
+  // Toggle between 1x and 2x zoom
+  const targetScale = scale.value < 1.5 ? 2 : 1
+  const scaleRatio = targetScale / scale.value
+
+  // Calculate new scroll position to zoom towards tap point
+  const scrollLeft = scrollContainer.scrollLeft
+  const scrollTop = scrollContainer.scrollTop
+
+  const newScrollLeft = focalPoint.x * scaleRatio - (focalPoint.x - scrollLeft)
+  const newScrollTop = focalPoint.y * scaleRatio - (focalPoint.y - scrollTop)
+
+  // Apply scale with smooth transition
+  scale.value = targetScale
+  emit('scaleChange', targetScale)
+
+  nextTick(() => {
+    // Smoothly scroll to the new position
+    scrollContainer.scrollTo({
+      left: Math.max(0, newScrollLeft),
+      top: Math.max(0, newScrollTop),
+      behavior: 'smooth',
+    })
+    rerenderAllPages()
+  })
 }
 
 // Scroll handler for updating current page and lazy loading
@@ -434,8 +583,8 @@ onMounted(() => {
 onUnmounted(() => {
   cleanup()
 
-  if (doubleTapTimeout.value) {
-    clearTimeout(doubleTapTimeout.value)
+  if (gestureEndTimeout.value) {
+    clearTimeout(gestureEndTimeout.value)
   }
 })
 </script>
@@ -625,14 +774,19 @@ onUnmounted(() => {
     >
       <div
         ref="pagesContainerRef"
-        class="flex flex-col items-center gap-4 p-4 md:gap-6 md:p-6"
+        class="inline-flex min-w-full flex-col gap-4 p-4 md:gap-6 md:p-6"
+        :style="{
+          transform: isGestureActive ? `scale(${visualScale})` : 'none',
+          transformOrigin: transformOrigin,
+          willChange: isGestureActive ? 'transform' : 'auto',
+        }"
       >
         <div
           v-for="pageNum in numPages"
           :key="pageNum"
           :data-page-num="pageNum"
           :class="pageClass"
-          class="flex items-center justify-center overflow-hidden"
+          class="mx-auto flex shrink-0 items-center justify-center overflow-hidden"
           :style="getPageStyle(pageNum)"
         >
           <canvas
